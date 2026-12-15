@@ -1,0 +1,308 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>WACZ HTML Diff Viewer</title>
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/diff2html@3.4.53/bundles/css/diff2html.min.css" />
+  <style>
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      margin: 0;
+      padding: 20px;
+      background: #f6f8fa;
+      color: #24292f;
+    }
+    .header {
+      background: #fff;
+      padding: 20px;
+      border-radius: 8px;
+      border: 1px solid #d0d7de;
+      margin-bottom: 20px;
+    }
+    .controls {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 15px;
+      align-items: flex-end;
+      margin-top: 15px;
+    }
+    .file-box {
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+    }
+    button {
+      background: #2da44e;
+      color: white;
+      border: none;
+      padding: 10px 18px;
+      border-radius: 6px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    button:disabled {
+      background: #94d3a2;
+      cursor: not-allowed;
+    }
+    select {
+      padding: 8px;
+      border-radius: 6px;
+      border: 1px solid #d0d7de;
+      max-width: 400px;
+    }
+    #status {
+      margin-top: 10px;
+      font-size: 0.9rem;
+      color: #57606a;
+    }
+    #diff-output {
+      background: #fff;
+      border-radius: 8px;
+      overflow-x: auto;
+    }
+  </style>
+</head>
+<body>
+
+<div class="header">
+  <h2 style="margin:0;">WACZ HTML Diff Tool</h2>
+  <p style="margin:5px 0 0; color:#57606a;">Compare raw HTML responses stored inside two .wacz archives completely in your browser.</p>
+
+  <div class="controls">
+    <div class="file-box">
+      <label><strong>1. Base WACZ (Old):</strong></label>
+      <input type="file" id="wacz1" accept=".wacz,.zip" />
+    </div>
+    <div class="file-box">
+      <label><strong>2. Target WACZ (New):</strong></label>
+      <input type="file" id="wacz2" accept=".wacz,.zip" />
+    </div>
+    <button id="compareBtn">Extract & Compare</button>
+  </div>
+
+  <div class="controls" id="urlSelectorContainer" style="display:none; margin-top: 15px; border-top: 1px solid #eee; padding-top: 15px;">
+    <div class="file-box">
+      <label><strong>Select Captured Page URL:</strong></label>
+      <select id="urlSelect"></select>
+    </div>
+    <button id="exportBtn" style="background:#0969da;">Download Selected HTMLs</button>
+  </div>
+
+  <div id="status"></div>
+</div>
+
+<div id="diff-output"></div>
+
+<!-- Dependencies via CDN -->
+<script src="https://cdn.jsdelivr.net/npm/jszip@3.10.1/dist/jszip.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/pako@1.0.11/dist/pako.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/diff@5.2.0/dist/diff.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/diff2html@3.4.53/bundles/js/diff2html-ui.min.js"></script>
+
+<script>
+  let pages1 = {};
+  let pages2 = {};
+
+  const statusEl = document.getElementById('status');
+  const compareBtn = document.getElementById('compareBtn');
+  const urlSelect = document.getElementById('urlSelect');
+  const urlContainer = document.getElementById('urlSelectorContainer');
+  const diffOutput = document.getElementById('diff-output');
+
+  function gunzipWarcMembers(bytes) {
+    const chunks = [];
+    let totalLength = 0;
+    let offset = 0;
+
+    while (offset < bytes.length) {
+      const inflater = new pako.Inflate({ windowBits: 31 });
+      inflater.push(bytes.subarray(offset), true);
+
+      if (inflater.err) {
+        throw new Error(inflater.msg || 'Unable to decompress a WARC gzip member.');
+      }
+
+      const consumed = inflater.strm.total_in;
+      if (consumed === 0) {
+        throw new Error('Unable to decompress WARC gzip data: no progress.');
+      }
+
+      chunks.push(inflater.result);
+      totalLength += inflater.result.length;
+      offset += consumed;
+    }
+
+    const output = new Uint8Array(totalLength);
+    let outputOffset = 0;
+    for (const chunk of chunks) {
+      output.set(chunk, outputOffset);
+      outputOffset += chunk.length;
+    }
+    return output;
+  }
+
+  // Parse a WACZ file and return a map of { url: htmlString }
+  async function extractHtmlFromWacz(file) {
+    const zip = await JSZip.loadAsync(file);
+    const htmlMap = {};
+
+    // Find all WARC files inside archive/ folder
+    const warcEntries = Object.keys(zip.files).filter(
+      name => name.startsWith('archive/') && (name.endsWith('.warc') || name.endsWith('.warc.gz'))
+    );
+
+    for (const entryName of warcEntries) {
+      let rawBytes = await zip.files[entryName].async('uint8array');
+      if (entryName.endsWith('.gz')) {
+        rawBytes = gunzipWarcMembers(rawBytes);
+      }
+      parseWarcRecords(rawBytes, htmlMap);
+    }
+    return htmlMap;
+  }
+
+  // Lightweight WARC 1.0/1.1 binary parser for text/html response records
+  function parseWarcRecords(bytes, htmlMap) {
+    const decoder = new TextDecoder('utf-8', { fatal: false });
+    let offset = 0;
+
+    function indexOfSubarray(arr, sub, start) {
+      for (let i = start; i <= arr.length - sub.length; i++) {
+        let match = true;
+        for (let j = 0; j < sub.length; j++) {
+          if (arr[i + j] !== sub[j]) { match = false; break; }
+        }
+        if (match) return i;
+      }
+      return -1;
+    }
+
+    const crlfcrlf = new Uint8Array([13, 10, 13, 10]);
+
+    while (offset < bytes.length) {
+      // Skip leading whitespace/newlines
+      while (offset < bytes.length && (bytes[offset] === 13 || bytes[offset] === 10)) offset++;
+      if (offset >= bytes.length) break;
+
+      const warcHeaderEnd = indexOfSubarray(bytes, crlfcrlf, offset);
+      if (warcHeaderEnd === -1) break;
+
+      const warcHeaderText = decoder.decode(bytes.subarray(offset, warcHeaderEnd));
+      const contentLenMatch = warcHeaderText.match(/Content-Length:\s*(\d+)/i);
+      const typeMatch = warcHeaderText.match(/WARC-Type:\s*(\S+)/i);
+      const uriMatch = warcHeaderText.match(/WARC-Target-URI:\s*(\S+)/i);
+
+      if (!contentLenMatch) break;
+      const contentLength = parseInt(contentLenMatch[1], 10);
+      const payloadStart = warcHeaderEnd + 4;
+      const payloadEnd = payloadStart + contentLength;
+
+      if (typeMatch && typeMatch[1].toLowerCase() === 'response' && uriMatch) {
+        const uri = uriMatch[1];
+        const payloadBytes = bytes.subarray(payloadStart, payloadEnd);
+        const httpHeaderEnd = indexOfSubarray(payloadBytes, crlfcrlf, 0);
+
+        if (httpHeaderEnd !== -1) {
+          const httpHeaderText = decoder.decode(payloadBytes.subarray(0, httpHeaderEnd));
+          if (/Content-Type:\s*text\/html/i.test(httpHeaderText)) {
+            const bodyBytes = payloadBytes.subarray(httpHeaderEnd + 4);
+            // Store first main HTML match per URI
+            if (!htmlMap[uri]) {
+              htmlMap[uri] = decoder.decode(bodyBytes);
+            }
+          }
+        }
+      }
+      offset = payloadEnd;
+    }
+  }
+
+  // Simple HTML pretty-printer so minified HTML diffs cleanly line-by-line
+  function formatHtml(html) {
+    return html.replace(/></g, '>\n<');
+  }
+
+  function renderDiff(url) {
+    const oldHtml = formatHtml(pages1[url] || '<!-- Page not found in Base WACZ -->');
+    const newHtml = formatHtml(pages2[url] || '<!-- Page not found in Target WACZ -->');
+
+    const unifiedDiff = Diff.createTwoFilesPatch(
+      `Base: ${url}`,
+      `Target: ${url}`,
+      oldHtml,
+      newHtml
+    );
+
+    const targetElement = document.getElementById('diff-output');
+    const diff2htmlUi = new Diff2HtmlUI(targetElement, unifiedDiff, {
+      drawFileList: false,
+      matching: 'lines',
+      outputFormat: 'side-by-side',
+      highlight: true
+    });
+    diff2htmlUi.draw();
+  }
+
+  compareBtn.addEventListener('click', async () => {
+    const file1 = document.getElementById('wacz1').files[0];
+    const file2 = document.getElementById('wacz2').files[0];
+
+    if (!file1 || !file2) {
+      statusEl.textContent = 'Please select both .wacz files first.';
+      return;
+    }
+
+    try {
+      compareBtn.disabled = true;
+      statusEl.textContent = 'Extracting and decompressing WACZ archives...';
+
+      [pages1, pages2] = await Promise.all([
+        extractHtmlFromWacz(file1),
+        extractHtmlFromWacz(file2)
+      ]);
+
+      const allUrls = Array.from(new Set([...Object.keys(pages1), ...Object.keys(pages2)]));
+
+      if (allUrls.length === 0) {
+        statusEl.textContent = 'No text/html response records found in these archives.';
+        urlContainer.style.display = 'none';
+        return;
+      }
+
+      urlSelect.innerHTML = '';
+      allUrls.forEach(url => {
+        const opt = document.createElement('option');
+        opt.value = url;
+        opt.textContent = url;
+        urlSelect.appendChild(opt);
+      });
+
+      urlContainer.style.display = 'flex';
+      statusEl.textContent = `Found ${allUrls.length} HTML page(s). Showing diff below.`;
+      renderDiff(allUrls[0]);
+    } catch (err) {
+      console.error(err);
+      statusEl.textContent = 'Error parsing WACZ files: ' + err.message;
+    } finally {
+      compareBtn.disabled = false;
+    }
+  });
+
+  urlSelect.addEventListener('change', (e) => renderDiff(e.target.value));
+
+  document.getElementById('exportBtn').addEventListener('click', () => {
+    const url = urlSelect.value;
+    const download = (content, filename) => {
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(new Blob([content], { type: 'text/html' }));
+      a.download = filename;
+      a.click();
+    };
+    if (pages1[url]) download(pages1[url], 'base_page.html');
+    if (pages2[url]) download(pages2[url], 'target_page.html');
+  });
+</script>
+
+</body>
+</html>
