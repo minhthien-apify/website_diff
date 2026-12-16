@@ -61,6 +61,17 @@
       border-radius: 8px;
       overflow-x: auto;
     }
+    #differences-output {
+      box-sizing: border-box;
+      width: 100%;
+      min-height: 180px;
+      margin: 8px 0 20px;
+      padding: 10px;
+      border: 1px solid #d0d7de;
+      border-radius: 6px;
+      font: 13px/1.5 ui-monospace, SFMono-Regular, Consolas, monospace;
+      resize: vertical;
+    }
   </style>
 </head>
 <body>
@@ -87,11 +98,14 @@
       <select id="urlSelect"></select>
     </div>
     <button id="exportBtn" style="background:#0969da;">Download Selected HTMLs</button>
+    <button id="differencesBtn" style="background:#6f42c1;">Show Differences Only</button>
   </div>
 
   <div id="status"></div>
 </div>
 
+<label for="differences-output"><strong>Changed lines only:</strong></label>
+<textarea id="differences-output" readonly placeholder="Click “Show Differences Only” to list removed and added lines."></textarea>
 <div id="diff-output"></div>
 
 <!-- Dependencies via CDN -->
@@ -109,6 +123,7 @@
   const urlSelect = document.getElementById('urlSelect');
   const urlContainer = document.getElementById('urlSelectorContainer');
   const diffOutput = document.getElementById('diff-output');
+  const differencesOutput = document.getElementById('differences-output');
 
   function gunzipWarcMembers(bytes) {
     const chunks = [];
@@ -247,6 +262,7 @@
   compareBtn.addEventListener('click', async () => {
     const file1 = document.getElementById('wacz1').files[0];
     const file2 = document.getElementById('wacz2').files[0];
+    differencesOutput.value = '';
 
     if (!file1 || !file2) {
       statusEl.textContent = 'Please select both .wacz files first.';
@@ -289,7 +305,27 @@
     }
   });
 
-  urlSelect.addEventListener('change', (e) => renderDiff(e.target.value));
+  urlSelect.addEventListener('change', (e) => {
+    differencesOutput.value = '';
+    renderDiff(e.target.value);
+  });
+
+  document.getElementById('differencesBtn').addEventListener('click', () => {
+    const url = urlSelect.value;
+    const oldHtml = formatHtml(pages1[url] || '<!-- Page not found in Base WACZ -->');
+    const newHtml = formatHtml(pages2[url] || '<!-- Page not found in Target WACZ -->');
+    const changes = Diff.diffLines(oldHtml, newHtml);
+
+    differencesOutput.value = changes
+      .filter(part => part.added || part.removed)
+      .flatMap(part => {
+        const lines = part.value.split('\n');
+        if (lines[lines.length - 1] === '') lines.pop();
+        const prefix = part.removed ? '- ' : '+ ';
+        return lines.map(line => prefix + line);
+      })
+      .join('\n');
+  });
 
   document.getElementById('exportBtn').addEventListener('click', () => {
     const url = urlSelect.value;
