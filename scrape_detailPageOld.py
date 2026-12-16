@@ -131,7 +131,11 @@ def scrape_values(html_responses: list[bytes]) -> tuple[str | None, str | None]:
 
 
 def main() -> None:
-    folder = Path(__file__).resolve().parent
+    try:
+        folder = Path(__file__).resolve().parent
+    except NameError:
+        folder = Path.cwd()
+
     available = existing_files(folder)
     missing = [name for name in EXPECTED_FILES if name not in available]
 
