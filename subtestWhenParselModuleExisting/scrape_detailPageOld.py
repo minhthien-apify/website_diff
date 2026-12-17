@@ -3,7 +3,7 @@ import re
 import zipfile
 from pathlib import Path
 
-from bs4 import BeautifulSoup
+from parsel import Selector
 
 
 EXPECTED_FILES = (
@@ -97,24 +97,28 @@ def extract_html_responses(wacz_path: Path) -> list[str]:
     return html_responses
 
 
-def scrape_values(html_responses: list[bytes]) -> tuple[str | None, str | None]:
+def scrape_values(html_responses: list[str]) -> tuple[str | None, str | None]:
     best_values = (None, None)
     best_score = 0
 
     for html in html_responses:
-        soup = BeautifulSoup(html, "html.parser")
+        selector = Selector(text=html)
 
         invites = None
-        for title in soup.select("span.title"):
-            if title.get_text(" ", strip=True).casefold() == "invites sent:":
-                value = title.find_next_sibling("div", class_="value")
+        for title in selector.css("span.title"):
+            title_text = title.xpath("normalize-space(.)").get()
+            if title_text and title_text.casefold() == "invites sent:":
+                value = title.xpath(
+                    'following-sibling::div[contains(concat(" ", normalize-space(@class), " "), " value ")][1]'
+                )
                 if value:
-                    invites = value.get_text(" ", strip=True)
+                    invites = value.xpath("normalize-space(.)").get()
                 break
 
         hire_rate = None
-        for div in soup.find_all("div"):
-            text = div.string.strip() if div.string else ""
+        for div in selector.css("div"):
+            text = div.xpath("string(.)").get() or ""
+            text = text.strip()
             match = re.search(r"(\d+(?:\.\d+)?%)\s*hire rate\b", text, re.IGNORECASE)
             if match:
                 hire_rate = match.group(1)
